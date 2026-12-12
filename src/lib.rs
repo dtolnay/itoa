@@ -53,7 +53,6 @@
 
 mod u128_ext;
 
-use core::hint;
 use core::mem::{self, MaybeUninit};
 use core::str;
 #[cfg(feature = "no-panic")]
@@ -102,14 +101,16 @@ impl Buffer {
 
     /// Print an integer into this buffer and return a reference to its string
     /// representation within the buffer.
+    #[inline]
     #[cfg_attr(feature = "no-panic", no_panic)]
     pub fn format<I: Integer>(&mut self, i: I) -> &str {
-        let buf_ptr = self.bytes.as_mut_ptr().cast::<I::Buffer>();
-        let string = i.write(unsafe { &mut *buf_ptr });
-        if string.len() > I::MAX_STR_LEN {
-            unsafe { hint::unreachable_unchecked() };
-        }
-        string
+        i.write(self)
+    }
+
+    // Each integer uses only the prefix that can hold its longest representation.
+    #[inline]
+    fn digits<const N: usize>(&mut self) -> &mut [MaybeUninit<u8>; N] {
+        (&mut self.bytes[..N]).try_into().unwrap()
     }
 }
 
@@ -128,7 +129,7 @@ mod private {
     pub trait Sealed: Copy {
         #[doc(hidden)]
         type Buffer: 'static;
-        fn write(self, buf: &mut Self::Buffer) -> &str;
+        fn write(self, buf: &mut super::Buffer) -> &str;
     }
 }
 
@@ -149,7 +150,8 @@ macro_rules! impl_Integer {
 
             #[inline]
             #[cfg_attr(feature = "no-panic", no_panic)]
-            fn write(self, buf: &mut Self::Buffer) -> &str {
+            fn write(self, buf: &mut Buffer) -> &str {
+                let buf: &mut Self::Buffer = buf.digits();
                 let offset = Unsigned::fmt(self, buf);
                 // SAFETY: Starting from `offset`, all elements of the slice have been set.
                 unsafe { slice_buffer_to_str(buf, offset) }
@@ -165,7 +167,8 @@ macro_rules! impl_Integer {
 
             #[inline]
             #[cfg_attr(feature = "no-panic", no_panic)]
-            fn write(self, buf: &mut Self::Buffer) -> &str {
+            fn write(self, buf: &mut Buffer) -> &str {
+                let buf: &mut Self::Buffer = buf.digits();
                 let mut offset = Self::MAX_STR_LEN - $Unsigned::MAX_STR_LEN;
                 offset += Unsigned::fmt(
                     self.unsigned_abs(),
@@ -201,7 +204,7 @@ macro_rules! impl_Integer_size {
 
             #[inline]
             #[cfg_attr(feature = "no-panic", no_panic)]
-            fn write(self, buf: &mut Self::Buffer) -> &str {
+            fn write(self, buf: &mut Buffer) -> &str {
                 (self as $primitive).write(buf)
             }
         }
@@ -216,16 +219,43 @@ impl_Integer_size!(isize as i64 #[cfg(target_pointer_width = "64")]);
 impl_Integer_size!(usize as u64 #[cfg(target_pointer_width = "64")]);
 
 #[repr(C, align(2))]
-struct DecimalPairs([u8; 200]);
+struct DecimalPairs([[u8; 2]; 100]);
 
-// The string of all two-digit numbers in range 00..99 is used as a lookup table.
-static DECIMAL_PAIRS: DecimalPairs = DecimalPairs(
-    *b"0001020304050607080910111213141516171819\
-       2021222324252627282930313233343536373839\
-       4041424344454647484950515253545556575859\
-       6061626364656667686970717273747576777879\
-       8081828384858687888990919293949596979899",
-);
+static DECIMAL_PAIRS: DecimalPairs = {
+    let mut pairs = [[0; 2]; 100];
+    let mut i = 0;
+    while i < pairs.len() {
+        pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    DecimalPairs(pairs)
+};
+
+/// Return both ASCII digits, including the leading zero for values below 10.
+///
+/// # Safety
+///
+/// `pair` must be less than 100.
+#[inline]
+unsafe fn decimal_pair(pair: u32) -> [u8; 2] {
+    debug_assert!(pair < 100);
+    // SAFETY: the caller guarantees that pair is in 0..100.
+    unsafe { *DECIMAL_PAIRS.0.get_unchecked(pair as usize) }
+}
+
+/// Return four ASCII digits, including any leading zeros.
+///
+/// # Safety
+///
+/// `quad` must be less than `10_000`.
+#[inline]
+unsafe fn decimal_quad(quad: u32) -> [u8; 4] {
+    let (hi, lo) = divmod100(quad);
+    // SAFETY: both the quotient and the remainder are less than 100.
+    let [a, b] = unsafe { decimal_pair(hi) };
+    let [c, d] = unsafe { decimal_pair(lo) };
+    [a, b, c, d]
+}
 
 // Returns {value / 100, value % 100} correct for values of up to 4 digits.
 fn divmod100(value: u32) -> (u32, u32) {
@@ -260,6 +290,7 @@ macro_rules! impl_Unsigned {
     ($Unsigned:ident) => {
         impl Unsigned for $Unsigned {
             #[cfg_attr(feature = "no-panic", no_panic)]
+            #[inline]
             fn fmt(self, buf: &mut Self::Buffer) -> usize {
                 // Count the number of bytes in buf that are not initialized.
                 let mut offset = buf.len();
@@ -282,16 +313,14 @@ macro_rules! impl_Unsigned {
                         .expect("branch is not hit for types that cannot fit 1E4 (u8)");
                     let quad = remain % scale;
                     remain /= scale;
-                    let (pair1, pair2) = divmod100(quad as u32);
+                    // SAFETY: quad is the remainder modulo 10_000 and offset was
+                    // moved back by four to make room for these digits.
                     unsafe {
-                        buf.get_unchecked_mut(offset + 0)
-                            .write(*DECIMAL_PAIRS.0.get_unchecked(pair1 as usize * 2 + 0));
-                        buf.get_unchecked_mut(offset + 1)
-                            .write(*DECIMAL_PAIRS.0.get_unchecked(pair1 as usize * 2 + 1));
-                        buf.get_unchecked_mut(offset + 2)
-                            .write(*DECIMAL_PAIRS.0.get_unchecked(pair2 as usize * 2 + 0));
-                        buf.get_unchecked_mut(offset + 3)
-                            .write(*DECIMAL_PAIRS.0.get_unchecked(pair2 as usize * 2 + 1));
+                        let [a, b, c, d] = decimal_quad(quad as u32);
+                        buf.get_unchecked_mut(offset + 0).write(a);
+                        buf.get_unchecked_mut(offset + 1).write(b);
+                        buf.get_unchecked_mut(offset + 2).write(c);
+                        buf.get_unchecked_mut(offset + 3).write(d);
                     }
                 }
 
@@ -301,11 +330,12 @@ macro_rules! impl_Unsigned {
 
                     let (last, pair) = divmod100(remain as u32);
                     remain = last as Self;
+                    // SAFETY: pair is the remainder modulo 100 and offset was
+                    // moved back by two to make room for these digits.
                     unsafe {
-                        buf.get_unchecked_mut(offset + 0)
-                            .write(*DECIMAL_PAIRS.0.get_unchecked(pair as usize * 2 + 0));
-                        buf.get_unchecked_mut(offset + 1)
-                            .write(*DECIMAL_PAIRS.0.get_unchecked(pair as usize * 2 + 1));
+                        let [a, b] = decimal_pair(pair);
+                        buf.get_unchecked_mut(offset + 0).write(a);
+                        buf.get_unchecked_mut(offset + 1).write(b);
                     }
                 }
 
@@ -333,6 +363,7 @@ impl_Unsigned!(u64);
 
 impl Unsigned for u128 {
     #[cfg_attr(feature = "no-panic", no_panic)]
+    #[inline]
     fn fmt(self, buf: &mut Self::Buffer) -> usize {
         // Optimize common-case zero, which would also need special treatment due to
         // its "leading" zero.
@@ -368,16 +399,14 @@ impl Unsigned for u128 {
             // pull two pairs
             let quad = remain % 1_00_00;
             remain /= 1_00_00;
-            let (pair1, pair2) = divmod100(quad as u32);
+            // SAFETY: quad is the remainder modulo 10_000 and offset was
+            // moved back by four to make room for these digits.
             unsafe {
-                buf.get_unchecked_mut(offset + 0)
-                    .write(*DECIMAL_PAIRS.0.get_unchecked(pair1 as usize * 2 + 0));
-                buf.get_unchecked_mut(offset + 1)
-                    .write(*DECIMAL_PAIRS.0.get_unchecked(pair1 as usize * 2 + 1));
-                buf.get_unchecked_mut(offset + 2)
-                    .write(*DECIMAL_PAIRS.0.get_unchecked(pair2 as usize * 2 + 0));
-                buf.get_unchecked_mut(offset + 3)
-                    .write(*DECIMAL_PAIRS.0.get_unchecked(pair2 as usize * 2 + 1));
+                let [a, b, c, d] = decimal_quad(quad as u32);
+                buf.get_unchecked_mut(offset + 0).write(a);
+                buf.get_unchecked_mut(offset + 1).write(b);
+                buf.get_unchecked_mut(offset + 2).write(c);
+                buf.get_unchecked_mut(offset + 3).write(d);
             }
         }
 
@@ -387,11 +416,12 @@ impl Unsigned for u128 {
 
             let (last, pair) = divmod100(remain as u32);
             remain = last as u64;
+            // SAFETY: pair is the remainder modulo 100 and offset was
+            // moved back by two to make room for these digits.
             unsafe {
-                buf.get_unchecked_mut(offset + 0)
-                    .write(*DECIMAL_PAIRS.0.get_unchecked(pair as usize * 2 + 0));
-                buf.get_unchecked_mut(offset + 1)
-                    .write(*DECIMAL_PAIRS.0.get_unchecked(pair as usize * 2 + 1));
+                let [a, b] = decimal_pair(pair);
+                buf.get_unchecked_mut(offset + 0).write(a);
+                buf.get_unchecked_mut(offset + 1).write(b);
             }
         }
 
@@ -420,27 +450,15 @@ fn enc_16lsd<const OFFSET: usize>(buf: &mut [MaybeUninit<u8>], n: u64) {
         // pull two pairs
         let quad = remain % 1_00_00;
         remain /= 1_00_00;
-        let (pair1, pair2) = divmod100(quad as u32);
-        unsafe {
-            buf[quad_index * 4 + OFFSET + 0]
-                .write(*DECIMAL_PAIRS.0.get_unchecked(pair1 as usize * 2 + 0));
-            buf[quad_index * 4 + OFFSET + 1]
-                .write(*DECIMAL_PAIRS.0.get_unchecked(pair1 as usize * 2 + 1));
-            buf[quad_index * 4 + OFFSET + 2]
-                .write(*DECIMAL_PAIRS.0.get_unchecked(pair2 as usize * 2 + 0));
-            buf[quad_index * 4 + OFFSET + 3]
-                .write(*DECIMAL_PAIRS.0.get_unchecked(pair2 as usize * 2 + 1));
-        }
+        // SAFETY: quad is the remainder modulo 10_000.
+        let digits = unsafe { decimal_quad(quad as u32) };
+        let start = quad_index * 4 + OFFSET;
+        buf[start..start + 4].copy_from_slice(&digits.map(MaybeUninit::new));
     }
 
-    // final two pairs
-    let (pair1, pair2) = divmod100(remain as u32);
-    unsafe {
-        buf[OFFSET + 0].write(*DECIMAL_PAIRS.0.get_unchecked(pair1 as usize * 2 + 0));
-        buf[OFFSET + 1].write(*DECIMAL_PAIRS.0.get_unchecked(pair1 as usize * 2 + 1));
-        buf[OFFSET + 2].write(*DECIMAL_PAIRS.0.get_unchecked(pair2 as usize * 2 + 0));
-        buf[OFFSET + 3].write(*DECIMAL_PAIRS.0.get_unchecked(pair2 as usize * 2 + 1));
-    }
+    // SAFETY: after writing twelve of the sixteen digits, at most four remain.
+    let digits = unsafe { decimal_quad(remain as u32) };
+    buf[OFFSET..OFFSET + 4].copy_from_slice(&digits.map(MaybeUninit::new));
 }
 
 // Euclidean division plus remainder with constant 1E16 basically consumes 16
