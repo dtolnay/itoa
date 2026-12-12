@@ -45,3 +45,31 @@ fn test_max_str_len() {
     assert_eq!(i128::MAX_STR_LEN, 40);
     assert_eq!(u128::MAX_STR_LEN, 39);
 }
+
+#[test]
+fn test_four_digit_groups() {
+    let mut buffer = itoa::Buffer::new();
+    let step = if cfg!(miri) { 101 } else { 1 };
+    for group in (0..10_000u32).step_by(step) {
+        let value = 10_000 + group;
+        assert_eq!(buffer.format(value), value.to_string());
+
+        // Exercise both 16-digit blocks, with zeros before and after the group.
+        let group = u128::from(group);
+        let wide = 10u128.pow(32) + group * 10u128.pow(24) + group * 10u128.pow(4);
+        assert_eq!(buffer.format(wide), wide.to_string());
+    }
+}
+
+#[test]
+fn test_reuse_across_widths() {
+    let mut buffer = itoa::Buffer::new();
+    for power in [10u128.pow(16), 10u128.pow(32)] {
+        for value in [power - 1, power, power + 1] {
+            assert_eq!(buffer.format(value), value.to_string());
+            assert_eq!(buffer.format(-1i8), "-1");
+            assert_eq!(buffer.format(0usize), "0");
+            assert_eq!(buffer.format(isize::MIN), isize::MIN.to_string());
+        }
+    }
+}
